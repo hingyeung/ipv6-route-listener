@@ -31,18 +31,54 @@ class Route:
         return f"{base_prefix}|{self.router}|{self.interface}|{self.is_prefix}"
 
 
+def router_is_local(router: str, iface: str) -> bool:
+    """Check whether an RA's advertised router address is actually this
+    host's own address on iface.
+
+    This happens when the Border Router shares this host's network
+    namespace (e.g. an OTBR container running with network_mode: host on
+    the same machine as this listener) - its RA is sourced from the host's
+    own link-local address. A route via your own address as the gateway is
+    invalid at the kernel level ("RTNETLINK answers: Invalid argument"),
+    regardless of the 'onlink' flag, so callers need to detect this case and
+    route directly through a different interface instead.
+    """
+    try:
+        result = subprocess.run(
+            ["ip", "-6", "addr", "show", "dev", iface, "scope", "link"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        return router in result.stdout
+    except Exception:
+        # If we can't determine this, fall back to the previous behavior
+        # (attempt the normal gateway route) rather than silently skipping it.
+        return False
+
+
 class RouteExecutor:
     """Handles the actual execution of route configuration commands."""
 
-    def __init__(self, logger: Logger, interface: str = DEFAULT_INTERFACE):
+    def __init__(
+        self,
+        logger: Logger,
+        interface: str = DEFAULT_INTERFACE,
+        self_route_iface: str | None = None,
+    ):
         """Initialize route executor.
 
         Args:
             logger: Logger instance for output
             interface: Network interface to use (default: eth0)
+            self_route_iface: Interface to route directly through when the RA's
+                router turns out to be this host's own address on `interface`
+                (see `router_is_local`). Typically the Border Router's own
+                mesh interface, e.g. `wpan0` for a co-located OTBR.
         """
         self.logger = logger
         self.interface = interface
+        self.self_route_iface = self_route_iface
         self.script_path = os.path.join(
             os.path.dirname(__file__), "..", "bin", "configure-ipv6-route.sh"
         )
@@ -62,19 +98,42 @@ class RouteExecutor:
             env = os.environ.copy()
             env["PREFIX"] = route.prefix
             env["PREFIX_LEN"] = str(prefix_len)
-            env["IFACE"] = self.interface
-            if route.router:
-                env["ROUTER"] = route.router
             env["IS_PREFIX"] = "1" if route.is_prefix else "0"
+
+            direct = route.router is not None and router_is_local(route.router, self.interface)
+            if direct:
+                if not self.self_route_iface:
+                    self.logger.error(
+                        f"⚠️  Router {route.router} for {route.prefix}/{prefix_len} is this "
+                        f"host's own address on {self.interface} (the Border Router shares "
+                        f"this host's network namespace). A gateway route via yourself is "
+                        f"invalid, so this route cannot be added as-is. Set "
+                        f"--self-route-iface/SELF_ROUTE_IFACE to the interface that actually "
+                        f"leads to the mesh (e.g. wpan0 for a co-located OTBR) to route it "
+                        f"directly instead."
+                    )
+                    return False
+                self.logger.info(
+                    f"🔁 Router {route.router} is this host's own address on {self.interface}; "
+                    f"routing {route.prefix}/{prefix_len} directly via "
+                    f"{self.self_route_iface} instead"
+                )
+                env["IFACE"] = self.self_route_iface
+                env["DIRECT"] = "1"
+            else:
+                env["IFACE"] = self.interface
+                env["DIRECT"] = "0"
+                if route.router:
+                    env["ROUTER"] = route.router
 
             # Log the parameters before running the script
             self.logger.info("🔍 Running script with parameters:")
             self.logger.info(f"   PREFIX: {route.prefix}")
             self.logger.info(f"   PREFIX_LEN: {prefix_len}")
-            self.logger.info(f"   IFACE: {self.interface}")
-            if route.router:
-                self.logger.info(f"   ROUTER: {route.router}")
-            else:
+            self.logger.info(f"   IFACE: {env['IFACE']}")
+            if env.get("ROUTER"):
+                self.logger.info(f"   ROUTER: {env['ROUTER']}")
+            elif not direct:
                 self.logger.error("⚠️  No router address provided")
             self.logger.info(f"   TYPE: {'prefix' if route.is_prefix else 'route'}")
 
@@ -105,12 +164,21 @@ class RouteExecutor:
 class RouteConfigurator:
     """Handles IPv6 route configuration."""
 
-    def __init__(self, logger: Logger, interface: str = DEFAULT_INTERFACE):
+    def __init__(
+        self,
+        logger: Logger,
+        interface: str = DEFAULT_INTERFACE,
+        self_route_iface: str | None = None,
+    ):
         """Initialize route configurator.
 
         Args:
             logger: Logger instance for output
             interface: Network interface to use (default: eth0)
+            self_route_iface: Interface to route directly through when a Border
+                Router's RA turns out to be sourced from this host's own address
+                on `interface` (see `router_is_local`). Typically the interface
+                a co-located Border Router uses for its mesh, e.g. `wpan0`.
         """
         self.logger = logger
         self.interface = interface
@@ -119,7 +187,7 @@ class RouteConfigurator:
         # warn when a different router takes over (the OS route silently
         # changes; this surface lets us notice).
         self.prefix_to_router: dict[str, str] = {}
-        self.executor = RouteExecutor(logger, interface)
+        self.executor = RouteExecutor(logger, interface, self_route_iface=self_route_iface)
 
     def is_configured(self, prefix: str, prefix_len: int, is_prefix: bool = False) -> bool:
         """Check if a route is already configured.

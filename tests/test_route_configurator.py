@@ -2,7 +2,12 @@
 
 from unittest.mock import MagicMock, patch
 
-from route_listener.route_configurator import Route, RouteConfigurator, RouteExecutor
+from route_listener.route_configurator import (
+    Route,
+    RouteConfigurator,
+    RouteExecutor,
+    router_is_local,
+)
 
 # --- Route dataclass tests ---
 
@@ -198,6 +203,99 @@ def test_configure_does_not_warn_for_same_router(mock_logger):
         call for call in mock_logger.error.call_args_list if "now advertised by" in call.args[0]
     ]
     assert warning_calls == []
+
+
+# --- Self-route (co-located Border Router) tests ---
+#
+# These cover the case where a Border Router shares this host's network
+# namespace (e.g. an OTBR container running with network_mode: host on the
+# same machine) - its RA is sourced from the host's own link-local address,
+# and "ip -6 route add ... via <self> dev eth0" is rejected by the kernel as
+# invalid regardless of the 'onlink' flag.
+
+
+def test_execute_uses_self_route_iface_when_router_is_local(mock_logger):
+    """When the RA's router is this host's own address, route directly via
+    self_route_iface instead of attempting the invalid self-gateway route."""
+    executor = RouteExecutor(mock_logger, interface="eth0", self_route_iface="wpan0")
+    route = Route(prefix="fd66:237:b2f9:1::", router="fe80::9209:d0ff:fe67:9efb", interface="eth0")
+
+    with patch("route_listener.route_configurator.router_is_local", return_value=True):
+        with patch("route_listener.route_configurator.subprocess.run") as mock_run:
+            mock_run.return_value = MagicMock(returncode=0, stdout="ok", stderr="")
+            result = executor.execute(route, prefix_len=64)
+
+    assert result is True
+    env = mock_run.call_args[1]["env"]
+    assert env["IFACE"] == "wpan0"
+    assert env["DIRECT"] == "1"
+    assert "ROUTER" not in env
+
+
+def test_execute_fails_fast_when_router_is_local_and_no_self_route_iface(mock_logger):
+    """Without self_route_iface configured, a self-originated RA can't be
+    routed correctly - fail fast with a clear error instead of repeatedly
+    attempting (and always failing) the invalid self-gateway route."""
+    executor = RouteExecutor(mock_logger, interface="eth0")  # no self_route_iface
+    route = Route(prefix="fd66:237:b2f9:1::", router="fe80::9209:d0ff:fe67:9efb", interface="eth0")
+
+    with patch("route_listener.route_configurator.router_is_local", return_value=True):
+        with patch("route_listener.route_configurator.subprocess.run") as mock_run:
+            result = executor.execute(route, prefix_len=64)
+
+    assert result is False
+    mock_logger.error.assert_called()
+    error_msg = mock_logger.error.call_args_list[0].args[0]
+    assert "own address" in error_msg
+    mock_run.assert_not_called()  # fails fast, never attempts the script
+
+
+def test_execute_normal_gateway_route_when_router_is_not_local(mock_logger):
+    """Sanity check: normal (external Border Router) behavior is unaffected
+    by having self_route_iface configured."""
+    executor = RouteExecutor(mock_logger, interface="eth0", self_route_iface="wpan0")
+    route = Route(
+        prefix="fd85:2bae:cb16:4256::", router="fe80::1812:9824:66b7:da8b", interface="eth0"
+    )
+
+    with patch("route_listener.route_configurator.router_is_local", return_value=False):
+        with patch("route_listener.route_configurator.subprocess.run") as mock_run:
+            mock_run.return_value = MagicMock(returncode=0, stdout="ok", stderr="")
+            result = executor.execute(route, prefix_len=64)
+
+    assert result is True
+    env = mock_run.call_args[1]["env"]
+    assert env["IFACE"] == "eth0"
+    assert env["ROUTER"] == "fe80::1812:9824:66b7:da8b"
+    assert env["DIRECT"] == "0"
+
+
+# --- router_is_local tests ---
+
+
+def test_router_is_local_true_when_address_present():
+    with patch("route_listener.route_configurator.subprocess.run") as mock_run:
+        mock_run.return_value = MagicMock(
+            returncode=0,
+            stdout="    inet6 fe80::9209:d0ff:fe67:9efb/64 scope link\n",
+            stderr="",
+        )
+        assert router_is_local("fe80::9209:d0ff:fe67:9efb", "eth0") is True
+
+
+def test_router_is_local_false_when_address_absent():
+    with patch("route_listener.route_configurator.subprocess.run") as mock_run:
+        mock_run.return_value = MagicMock(
+            returncode=0,
+            stdout="    inet6 fe80::1812:9824:66b7:da8b/64 scope link\n",
+            stderr="",
+        )
+        assert router_is_local("fe80::9209:d0ff:fe67:9efb", "eth0") is False
+
+
+def test_router_is_local_false_on_exception():
+    with patch("route_listener.route_configurator.subprocess.run", side_effect=Exception("boom")):
+        assert router_is_local("fe80::1", "eth0") is False
 
 
 def test_process_packet_info_multiple_prefixes(mock_logger):

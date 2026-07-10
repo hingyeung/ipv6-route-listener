@@ -47,4 +47,5 @@ RUN setcap cap_net_raw,cap_net_admin=eip $(readlink -f $(which python3))
 
 # Default command (can be overridden)
 ENV INTERFACE=ovs_eth2
-CMD ["/bin/sh", "bin/start.sh", "-i", "${INTERFACE}"]
+ENV SELF_ROUTE_IFACE=""
+CMD ["/bin/sh", "-c", "/bin/sh bin/start.sh -i ${INTERFACE} --self-route-iface \"${SELF_ROUTE_IFACE}\""]

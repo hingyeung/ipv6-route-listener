@@ -98,6 +98,11 @@ sudo route-listen -i eth0
       ```bash
       docker run -e CLEANUP_PREFIX_LENGTHS="64 56 48" ...
       ```
+    - `SELF_ROUTE_IFACE` - interface to route directly through when a Border Router's RA turns out to be sourced from *this host's own address* on `INTERFACE`. This happens when the Border Router shares this host's network namespace - for example, an OTBR container running with `network_mode: host` on the same machine as this listener. A gateway route via your own address is rejected by the kernel (`RTNETLINK answers: Invalid argument`) regardless of the `onlink` flag, so this case needs a direct route via the Border Router's own mesh interface instead:
+      ```bash
+      docker run -e SELF_ROUTE_IFACE=wpan0 ...
+      ```
+      Without this set, a self-originated RA logs a clear error and the route is skipped (rather than repeatedly attempting - and failing - the invalid gateway route on every RA).
 
 ## 🐍 Local Development
 

@@ -46,13 +46,18 @@ RouteConfigurator.configure(prefix, prefix_len, router, is_prefix)
    │  router-change warning via prefix_to_router map
    ▼
 RouteExecutor.execute(route, prefix_len)
-   │  sets PREFIX/PREFIX_LEN/IFACE/ROUTER/IS_PREFIX env vars
+   │  router_is_local(router, interface)? (RA sourced from this host's own
+   │  address on --interface, e.g. a co-located OTBR with network_mode: host)
+   │    yes + self_route_iface set -> IFACE=self_route_iface, DIRECT=1, no ROUTER
+   │    yes + self_route_iface unset -> log error, return False (fail fast)
+   │    no -> sets PREFIX/PREFIX_LEN/IFACE/ROUTER/IS_PREFIX env vars as before
    │  optionally inherits CLEANUP_PREFIX_LENGTHS from process env
    ▼
 bin/configure-ipv6-route.sh
    │  validates inputs, removes existing routes for the prefix, then:
    ▼
-ip -6 route add <prefix>/<len> via <router> dev <iface> [onlink]
+DIRECT=1: ip -6 route add <prefix>/<len> dev <iface>
+otherwise: ip -6 route add <prefix>/<len> via <router> dev <iface> [onlink]
 ```
 
 ## Key design decisions
@@ -66,6 +71,8 @@ ip -6 route add <prefix>/<len> via <router> dev <iface> [onlink]
 **Lists for prefixes/routes (not single keys).** A real Border Router can advertise multiple `PrefixInfo` and `RouteInfo` options in one RA. The earlier single-key shape silently dropped all but the last; the parser now returns lists and the configurator iterates them.
 
 **Per-router prefix tracking.** `RouteConfigurator.prefix_to_router` maps a base prefix to the most recent advertising router. When a new RA from a different router arrives for a known prefix, the existing OS route is replaced (silently) - the configurator logs an error so operators can see failover or misconfiguration events.
+
+**Self-originated RA detection (`router_is_local`).** When the Border Router shares this host's network namespace (e.g. an OTBR container run with `network_mode: host` on the same machine as this listener), its RA is sourced from the host's own link-local address. `ip -6 route add ... via <self> dev eth0` is rejected by the kernel as invalid - you can't be your own gateway - regardless of the `onlink` flag. `router_is_local` checks `ip -6 addr show dev <iface> scope link` for the router address; if it matches, `RouteExecutor` routes directly via `self_route_iface` (typically the Border Router's own mesh interface, e.g. `wpan0`) instead of attempting the invalid gateway route. Without `self_route_iface` configured, it fails fast with a clear log message rather than retrying the same failing command on every subsequent RA.
 
 **Logger as drop-in for stdlib logging.Logger.** Method names `setLevel` and `isEnabledFor` are intentional camelCase (with `# noqa: N802`) so callers can pass the wrapper anywhere a stdlib `Logger` is expected.
 

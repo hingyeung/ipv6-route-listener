@@ -54,17 +54,32 @@ validate_router() {
 check_var "PREFIX"
 check_var "PREFIX_LEN"
 check_var "IFACE"
-check_var "ROUTER"
 check_var "IS_PREFIX"
+
+# DIRECT=1 means the advertising router is this same host's own address
+# (e.g. a Border Router container running with network_mode: host on this
+# machine) - a gateway route via yourself is invalid at the kernel level, so
+# we add a direct route via IFACE instead and skip ROUTER entirely.
+DIRECT="${DIRECT:-0}"
+
+if [ "$DIRECT" != "1" ]; then
+    check_var "ROUTER"
+fi
 
 # Validate inputs
 validate_prefix "$PREFIX"
 validate_prefix_len "$PREFIX_LEN"
 validate_interface "$IFACE"
-validate_router "$ROUTER"
+if [ "$DIRECT" != "1" ]; then
+    validate_router "$ROUTER"
+fi
 
 # Log the configuration
-echo "🔍 Configuring ${IS_PREFIX:+prefix}${IS_PREFIX:-route}1: $PREFIX/$PREFIX_LEN via $ROUTER on interface $IFACE"
+if [ "$DIRECT" = "1" ]; then
+    echo "🔍 Configuring ${IS_PREFIX:+prefix}${IS_PREFIX:-route}1: $PREFIX/$PREFIX_LEN directly via $IFACE (no gateway - self-originated RA)"
+else
+    echo "🔍 Configuring ${IS_PREFIX:+prefix}${IS_PREFIX:-route}1: $PREFIX/$PREFIX_LEN via $ROUTER on interface $IFACE"
+fi
 
 # Remove any existing routes for this prefix
 # This includes both exact matches and higher-order subnets
@@ -92,12 +107,23 @@ for LENGTH in $CLEANUP_PREFIX_LENGTHS; do
     validate_prefix_len "$LENGTH"
     echo "   🗑️  Trying /$LENGTH routes..."
     ip -6 route del "$BASE_PREFIX/$LENGTH" 2>/dev/null || true
-    ip -6 route del "$BASE_PREFIX/$LENGTH" via "$ROUTER" dev "$IFACE" 2>/dev/null || true
+    if [ "$DIRECT" != "1" ]; then
+        ip -6 route del "$BASE_PREFIX/$LENGTH" via "$ROUTER" dev "$IFACE" 2>/dev/null || true
+    fi
 done
 
 # Add the new route with the specified prefix length
-echo "➕ Adding ${IS_PREFIX:+prefix}${IS_PREFIX:-route}1 to $BASE_PREFIX/$PREFIX_LEN via $ROUTER on $IFACE"
-if [ "$IS_PREFIX" = "1" ]; then
+if [ "$DIRECT" = "1" ]; then
+    echo "➕ Adding ${IS_PREFIX:+prefix}${IS_PREFIX:-route}1 to $BASE_PREFIX/$PREFIX_LEN directly on $IFACE"
+    cmd="ip -6 route add $BASE_PREFIX/$PREFIX_LEN dev $IFACE"
+    echo "   Executing: $cmd"
+    if ! output=$($cmd 2>&1); then
+        echo "❌ Failed to add direct route: $output"
+        exit 1
+    fi
+    echo "✅ Direct route added successfully"
+elif [ "$IS_PREFIX" = "1" ]; then
+    echo "➕ Adding ${IS_PREFIX:+prefix}${IS_PREFIX:-route}1 to $BASE_PREFIX/$PREFIX_LEN via $ROUTER on $IFACE"
     # For prefixes, we add a route with the 'onlink' flag
     cmd="ip -6 route add $BASE_PREFIX/$PREFIX_LEN via $ROUTER dev $IFACE onlink"
     echo "   Executing: $cmd"
@@ -107,6 +133,7 @@ if [ "$IS_PREFIX" = "1" ]; then
     fi
     echo "✅ Prefix added successfully"
 else
+    echo "➕ Adding ${IS_PREFIX:+prefix}${IS_PREFIX:-route}1 to $BASE_PREFIX/$PREFIX_LEN via $ROUTER on $IFACE"
     # For routes, we add a normal route without the onlink flag
     cmd="ip -6 route add $BASE_PREFIX/$PREFIX_LEN via $ROUTER dev $IFACE"
     echo "   Executing: $cmd"
